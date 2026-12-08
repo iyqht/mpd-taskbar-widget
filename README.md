@@ -1,5 +1,7 @@
 This was built 100% by Gemini free version because I'm a broke student with no coding experience.
 
+The v0.1 is the old version using PySide6 and FluentDesign which is too heavy for a systray so use this version if you want a smaller install size.
+
 # Windows MPD Taskbar Widget
 
 A lightweight system tray now-playing flyout for Music Player Daemon (MPD) on Windows 10 and 11, built with Python, `tkinter`, `Pillow`, `pywin32`, and `python-mpd2`.
