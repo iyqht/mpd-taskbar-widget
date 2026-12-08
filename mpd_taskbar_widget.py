@@ -1,384 +1,682 @@
-import sys
-from PySide6.QtCore import Qt, QThread, Signal, QSize, QTimer, QPoint
-from PySide6.QtGui import QPixmap, QAction, QPainter, QFontMetrics, QFont, QCursor
-from PySide6.QtWidgets import (
-    QApplication, QHBoxLayout, QVBoxLayout, QWidget,
-    QSystemTrayIcon, QMenu, QLabel
-)
+import ctypes
+from ctypes import wintypes
+import io
+import queue
+import threading
+import time
+import tkinter as tk
+from PIL import Image, ImageDraw, ImageTk
 from mpd import MPDClient, MPDError
-
-from qfluentwidgets import (
-    CardWidget, BodyLabel, CaptionLabel,
-    TransparentToolButton, FluentIcon as FIF,
-    setTheme, Theme
-)
-
-# --- Smooth Scrolling Marquee Label ---
-class MarqueeLabel(QLabel):
-    def __init__(self, text="", parent=None):
-        super().__init__(text, parent)
-        self.offset = 0
-        self.scroll_direction = 1
-        self.is_overflowing = False
-        
-        # Timer to drive the smooth marquee animation
-        self.timer = QTimer(self)
-        self.timer.setInterval(40)  # ~25 FPS smooth scrolling
-        self.timer.timeout.connect(self.update_offset)
-
-    def setText(self, text):
-        super().setText(text)
-        self.check_overflow()
-
-    def check_overflow(self):
-        fm = QFontMetrics(self.font())
-        text_width = fm.horizontalAdvance(self.text())
-        
-        if text_width > self.width():
-            self.is_overflowing = True
-            self.offset = 0
-            if not self.timer.isActive():
-                self.timer.start()
-        else:
-            self.is_overflowing = False
-            self.timer.stop()
-            self.offset = 0
-        self.update()
-
-    def update_offset(self):
-        if not self.is_overflowing:
-            return
-        
-        fm = QFontMetrics(self.font())
-        text_width = fm.horizontalAdvance(self.text())
-        max_offset = text_width - self.width() + 10
-
-        self.offset += self.scroll_direction * 1.5  # Scroll speed
-        
-        # Bounce back and forth smoothly
-        if self.offset >= max_offset or self.offset <= 0:
-            self.scroll_direction *= -1
-            
-        self.update()
-
-    def paintEvent(self, event):
-        if not self.is_overflowing:
-            # Standard centered text if it fits
-            super().paintEvent(event)
-        else:
-            # Custom painted scrolling text for long titles
-            painter = QPainter(self)
-            painter.setPen(self.palette().color(self.foregroundRole()))
-            painter.setFont(self.font())
-            painter.drawText(int(-self.offset), self.height() - 6, self.text())
+import win32api
+import win32con
+import win32gui
 
 
-# --- MPD Async Worker Thread ---
-class MPDWorker(QThread):
-    status_updated = Signal(dict)
-    song_updated = Signal(dict)
-    cover_art_updated = Signal(bytes)
-    connection_changed = Signal(bool)
+WM_APP_TRAY = win32con.WM_APP + 10
+ID_TRAY_ICON = 1
+ID_MENU_QUIT = 1003
 
-    def __init__(self, host="127.0.0.1", port=6600):
-        super().__init__()
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class BITMAPINFO(ctypes.Structure):
+    _fields_ = [
+        ("bmiHeader", BITMAPINFOHEADER),
+        ("bmiColors", wintypes.DWORD * 3),
+    ]
+
+
+class NOTIFYICONIDENTIFIER(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("guidItem", ctypes.c_byte * 16),
+    ]
+
+
+def get_tray_icon_rect(hwnd: int, uid: int):
+    """Return (left, top, right, bottom) screen coordinates of the tray icon, or None."""
+    if not hwnd:
+        return None
+    try:
+        shell32 = ctypes.windll.shell32
+        nid = NOTIFYICONIDENTIFIER()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONIDENTIFIER)
+        nid.hWnd = hwnd
+        nid.uID = uid
+        rect = wintypes.RECT()
+        hr = shell32.Shell_NotifyIconGetRect(ctypes.byref(nid), ctypes.byref(rect))
+        if hr == 0 and rect.right > rect.left and rect.bottom > rect.top:
+            return (rect.left, rect.top, rect.right, rect.bottom)
+    except Exception:
+        pass
+    return None
+
+
+def make_tray_hicon() -> int:
+    width, height = 32, 32
+    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((3, 3, 29, 29), fill=(240, 240, 240, 255))
+    draw.polygon([(12, 9), (12, 23), (23, 16)], fill=(24, 24, 24, 255))
+
+    bgra_top_down = img.tobytes("raw", "BGRA")
+    row_bytes = width * 4
+    rows = [bgra_top_down[i : i + row_bytes] for i in range(0, len(bgra_top_down), row_bytes)]
+    bgra_bottom_up = b"".join(reversed(rows))
+
+    bmi = BITMAPINFO()
+    bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    bmi.bmiHeader.biWidth = width
+    bmi.bmiHeader.biHeight = height
+    bmi.bmiHeader.biPlanes = 1
+    bmi.bmiHeader.biBitCount = 32
+    bmi.bmiHeader.biCompression = win32con.BI_RGB
+
+    hdc = win32gui.GetDC(0)
+    ppv_bits = ctypes.c_void_p()
+    try:
+        hbm_color = ctypes.windll.gdi32.CreateDIBSection(
+            hdc,
+            ctypes.byref(bmi),
+            win32con.DIB_RGB_COLORS,
+            ctypes.byref(ppv_bits),
+            None,
+            0,
+        )
+        if not hbm_color or not ppv_bits.value:
+            raise OSError("CreateDIBSection failed")
+
+        ctypes.memmove(ppv_bits.value, bgra_bottom_up, len(bgra_bottom_up))
+        hbm_mask = win32gui.CreateBitmap(width, height, 1, 1, None)
+
+        try:
+            hicon = win32gui.CreateIconIndirect((True, 0, 0, hbm_mask, hbm_color))
+        finally:
+            win32gui.DeleteObject(hbm_mask)
+            win32gui.DeleteObject(hbm_color)
+
+        return hicon
+    finally:
+        win32gui.ReleaseDC(0, hdc)
+
+
+class MPDController:
+    def __init__(self, state_queue: queue.Queue, host="127.0.0.1", port=6600):
         self.host = host
         self.port = port
-        self.client = MPDClient()
+        self.state_queue = state_queue
         self.running = True
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(target=self._poll_loop, daemon=True)
 
-    def run(self):
-        while self.running:
-            try:
-                self.client.connect(self.host, self.port)
-                self.connection_changed.emit(True)
-
-                while self.running:
-                    status = self.client.status()
-                    song = self.client.currentsong()
-                    self.status_updated.emit(status)
-                    self.song_updated.emit(song)
-
-                    if "file" in song:
-                        try:
-                            art_data = self.client.readpicture(song["file"])
-                            if art_data and "binary" in art_data:
-                                self.cover_art_updated.emit(art_data["binary"])
-                            else:
-                                self.cover_art_updated.emit(b"")
-                        except MPDError:
-                            self.cover_art_updated.emit(b"")
-
-                    self.client.idle("player", "mixer")
-
-            except (MPDError, ConnectionRefusedError, OSError):
-                if self.running:
-                    self.connection_changed.emit(False)
-                    self.msleep(3000)
+    def start(self):
+        self._thread.start()
 
     def stop(self):
         self.running = False
+        self._stop_event.set()
+
+    def send_command(self, cmd, *args):
+        def _run():
+            client = MPDClient()
+            try:
+                client.timeout = 3
+                client.connect(self.host, self.port)
+                getattr(client, cmd)(*args)
+            except Exception as exc:
+                print(f"MPD command failed ({cmd}): {exc}")
+            finally:
+                try:
+                    client.disconnect()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _poll_loop(self):
+        while self.running and not self._stop_event.is_set():
+            client = MPDClient()
+            try:
+                client.timeout = 5
+                client.connect(self.host, self.port)
+
+                while self.running and not self._stop_event.is_set():
+                    status = client.status()
+                    song = client.currentsong()
+                    art_bytes = b""
+
+                    if "file" in song:
+                        try:
+                            art = client.readpicture(song["file"])
+                            if art and "binary" in art:
+                                art_bytes = art["binary"]
+                        except MPDError:
+                            art_bytes = b""
+
+                    self.state_queue.put((True, status, song, art_bytes))
+                    client.idle("player", "mixer")
+
+            except (MPDError, ConnectionRefusedError, OSError):
+                if not self.running:
+                    break
+                self.state_queue.put((False, {}, {}, b""))
+                self._stop_event.wait(3.0)
+            finally:
+                try:
+                    client.disconnect()
+                except Exception:
+                    pass
+
+
+class MarqueeCanvas(tk.Canvas):
+    def __init__(self, parent, width, height, bg, fg, font):
+        super().__init__(
+            parent,
+            width=width,
+            height=height,
+            bg=bg,
+            highlightthickness=0,
+            bd=0,
+        )
+        self.fg = fg
+        self.font = font
+        self.text = ""
+        self.offset = 0.0
+        self.pause_ticks = 0
+        self.overflows = False
+        self.text_px = 0
+        self.gap_px = 42
+        self._after_id = None
+        self._stopped = False
+        self._tick()
+
+    def set_text(self, text):
+        if text == self.text or self._stopped:
+            return
+        self.text = text
+        self.offset = 0.0
+        self.pause_ticks = 25
+        self._recompute_metrics()
+        self._redraw()
+
+    def _recompute_metrics(self):
+        temp = tk.Label(self, text=self.text, font=self.font)
+        temp.update_idletasks()
+        self.text_px = temp.winfo_reqwidth()
+        temp.destroy()
+        self.overflows = self.text_px > (int(self["width"]) + 4)
+
+    def _redraw(self):
+        if self._stopped:
+            return
+        self.delete("all")
+        w = int(self["width"])
+        h = int(self["height"])
+        y = h // 2
+
+        if not self.overflows:
+            self.create_text(w // 2, y, text=self.text, fill=self.fg, font=self.font, anchor="center")
+            return
+
+        step = self.text_px + self.gap_px
+        x = int(self.offset) - step
+        self.create_text(x, y, text=self.text, fill=self.fg, font=self.font, anchor="w")
+        self.create_text(x + step, y, text=self.text, fill=self.fg, font=self.font, anchor="w")
+
+    def _tick(self):
+        if self._stopped:
+            return
+        if self.overflows:
+            if self.pause_ticks > 0:
+                self.pause_ticks -= 1
+            else:
+                self.offset += 1.0
+                if self.offset >= (self.text_px + self.gap_px):
+                    self.offset = 0.0
+                    self.pause_ticks = 25
+                self._redraw()
+
+        self._after_id = self.after(30, self._tick)
+
+    def stop(self):
+        self._stopped = True
+        if self._after_id is not None:
+            try:
+                self.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+
+
+class FlyoutApp:
+    WIDTH = 340
+    HEIGHT = 400
+    COVER_SIZE = 220
+    BG = "#202020"
+    SURFACE = "#141414"
+    FG = "#FFFFFF"
+    SUBTLE = "#A6A6A6"
+
+    def __init__(self):
         try:
-            self.client.close()
-            self.client.disconnect()
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+
+        self._closing = False
+        self._flyout_shown = False
+        self._ui_queue = queue.Queue()
+        self._state_queue = queue.Queue()
+        self._tray_ready = threading.Event()
+        self._tray_tid = None
+
+        self.root = tk.Tk()
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.root.attributes("-alpha", 0.0)
+        self.root.configure(bg=self.BG)
+        self.root.geometry(f"{self.WIDTH}x{self.HEIGHT}+-2000+-2000")
+        self.root.update_idletasks()
+
+        self.flyout_x = -2000
+        self.flyout_y = -2000
+        self.cover_photo = None
+        self.opened_by_hover = False
+        self.last_tray_hover_time = 0.0
+        self.hover_candidate_since = None
+        self.hide_after_id = None
+        self.poll_after_id = None
+        self.tray_hwnd = None
+        self.tray_hicon = None
+
+        self._build_ui()
+
+        self._tray_thread = threading.Thread(target=self._tray_thread_main, daemon=True)
+        self._tray_thread.start()
+        self._tray_ready.wait(timeout=3.0)
+
+        self.mpd = MPDController(self._state_queue)
+        self.mpd.start()
+
+        self.poll_after_id = self.root.after(60, self._poll_timer)
+
+    def _build_ui(self):
+        outer = tk.Frame(
+            self.root,
+            bg=self.BG,
+            highlightbackground="#3A3A3A",
+            highlightthickness=1,
+        )
+        outer.pack(fill="both", expand=True)
+
+        self.cover_label = tk.Label(outer, bg=self.SURFACE, width=self.COVER_SIZE, height=self.COVER_SIZE)
+        self.cover_label.pack(pady=(22, 16))
+
+        self.title_marquee = MarqueeCanvas(
+            outer,
+            width=308,
+            height=34,
+            bg=self.BG,
+            fg=self.FG,
+            font=("Segoe UI", 14, "bold"),
+        )
+        self.title_marquee.pack()
+        self.title_marquee.set_text("Not Connected")
+
+        self.artist_marquee = MarqueeCanvas(
+            outer,
+            width=308,
+            height=28,
+            bg=self.BG,
+            fg=self.SUBTLE,
+            font=("Segoe UI", 12),
+        )
+        self.artist_marquee.pack(pady=(6, 16))
+        self.artist_marquee.set_text("Waiting for MPD...")
+
+    def _tray_thread_main(self):
+        self._tray_tid = win32api.GetCurrentThreadId()
+        hinst = win32api.GetModuleHandle(None)
+        class_name = "MPDTaskbarWidgetTrayWnd"
+
+        wc = win32gui.WNDCLASS()
+        wc.hInstance = hinst
+        wc.lpszClassName = class_name
+        wc.lpfnWndProc = self._tray_wnd_proc
+        try:
+            win32gui.RegisterClass(wc)
+        except win32gui.error:
+            pass
+
+        hwnd = win32gui.CreateWindow(
+            class_name,
+            class_name,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            hinst,
+            None,
+        )
+        self.tray_hwnd = hwnd
+        self.tray_hicon = make_tray_hicon()
+
+        flags = win32gui.NIF_ICON | win32gui.NIF_MESSAGE
+        nid = (hwnd, ID_TRAY_ICON, flags, WM_APP_TRAY, self.tray_hicon, "")
+        win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, nid)
+        self._tray_ready.set()
+
+        try:
+            win32gui.PumpMessages()
+        finally:
+            try:
+                win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (hwnd, ID_TRAY_ICON))
+            except Exception:
+                pass
+            if self.tray_hicon:
+                try:
+                    win32gui.DestroyIcon(self.tray_hicon)
+                except Exception:
+                    pass
+                self.tray_hicon = None
+            try:
+                win32gui.DestroyWindow(hwnd)
+            except Exception:
+                pass
+            self.tray_hwnd = None
+
+    def _show_context_menu(self, hwnd):
+        if self._closing:
+            return
+
+        menu = win32gui.CreatePopupMenu()
+        win32gui.AppendMenu(menu, win32con.MF_STRING, ID_MENU_QUIT, "Quit")
+
+        px, py = win32gui.GetCursorPos()
+        win32gui.SetForegroundWindow(hwnd)
+        cmd = win32gui.TrackPopupMenu(
+            menu,
+            win32con.TPM_RETURNCMD | win32con.TPM_NONOTIFY,
+            px,
+            py,
+            0,
+            hwnd,
+            None,
+        )
+        win32gui.PostMessage(hwnd, win32con.WM_NULL, 0, 0)
+        win32gui.DestroyMenu(menu)
+
+        if cmd == ID_MENU_QUIT:
+            self._ui_queue.put("quit")
+
+    def _tray_wnd_proc(self, hwnd, msg, wparam, lparam):
+        if msg == WM_APP_TRAY:
+            if self._closing:
+                return 0
+            if lparam == win32con.WM_LBUTTONUP:
+                self._ui_queue.put("pause")
+                return 0
+            if lparam == win32con.WM_RBUTTONUP:
+                self._show_context_menu(hwnd)
+                return 0
+        elif msg == win32con.WM_DESTROY:
+            win32gui.PostQuitMessage(0)
+            return 0
+        return win32gui.DefWindowProc(hwnd, msg, wparam, lparam)
+
+    def _drain_queues(self):
+        while True:
+            try:
+                action = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            if self._closing:
+                return
+            if action == "pause":
+                self.mpd.send_command("pause")
+            elif action == "quit":
+                self.quit_app()
+                return
+
+        latest_state = None
+        while True:
+            try:
+                latest_state = self._state_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        if latest_state is not None and not self._closing:
+            self._apply_state(*latest_state)
+
+    def _apply_state(self, connected, status, song, art_bytes):
+        if self._closing:
+            return
+
+        if not connected:
+            self.title_marquee.set_text("Disconnected")
+            self.artist_marquee.set_text("Reconnecting...")
+            self.cover_label.config(image="", width=self.COVER_SIZE, height=self.COVER_SIZE)
+            self.cover_photo = None
+            return
+
+        title = song.get("title") or song.get("file") or "Unknown"
+        artist = song.get("artist") or "Unknown Artist"
+        self.title_marquee.set_text(title)
+        self.artist_marquee.set_text(artist)
+
+        if art_bytes:
+            try:
+                img = Image.open(io.BytesIO(art_bytes)).convert("RGBA")
+                img = img.resize((self.COVER_SIZE, self.COVER_SIZE), Image.Resampling.LANCZOS)
+                self.cover_photo = ImageTk.PhotoImage(img)
+                self.cover_label.config(image=self.cover_photo, width=self.COVER_SIZE, height=self.COVER_SIZE)
+                return
+            except Exception:
+                pass
+
+        self.cover_photo = None
+        self.cover_label.config(image="", width=self.COVER_SIZE, height=self.COVER_SIZE)
+
+    def _screen_size_px(self):
+        sw = win32api.GetSystemMetrics(0)
+        sh = win32api.GetSystemMetrics(1)
+        return sw or self.root.winfo_screenwidth(), sh or self.root.winfo_screenheight()
+
+    def _position_above_tray(self):
+        sw, sh = self._screen_size_px()
+        rect = get_tray_icon_rect(self.tray_hwnd, ID_TRAY_ICON)
+        px, py = win32gui.GetCursorPos()
+
+        if rect:
+            left, top, right, bottom = rect
+            cx = (left + right) // 2
+            x = cx - (self.WIDTH // 2)
+            y = top - self.HEIGHT - 8
+            if y < 8:
+                y = min(sh - self.HEIGHT - 8, bottom + 8)
+        else:
+            x = px - (self.WIDTH // 2)
+            y = py - self.HEIGHT - 24
+            if y < 8:
+                y = min(sh - self.HEIGHT - 8, py + 16)
+
+        x = max(8, min(sw - self.WIDTH - 8, x))
+        self.flyout_x = x
+        self.flyout_y = y
+        self.root.geometry(f"{self.WIDTH}x{self.HEIGHT}+{x}+{y}")
+
+    def _apply_win32_topmost_noactivate(self, x: int, y: int, show: bool):
+        try:
+            tk_hwnd = int(self.root.winfo_id())
+            parent_hwnd = win32gui.GetParent(tk_hwnd)
+            target_hwnd = parent_hwnd or tk_hwnd
+            flags = win32con.SWP_NOACTIVATE | (win32con.SWP_SHOWWINDOW if show else win32con.SWP_HIDEWINDOW)
+            win32gui.SetWindowPos(
+                target_hwnd,
+                win32con.HWND_TOPMOST if show else win32con.HWND_NOTOPMOST,
+                x,
+                y,
+                self.WIDTH,
+                self.HEIGHT,
+                flags,
+            )
         except Exception:
             pass
 
-    def send_command(self, func, *args):
-        try:
-            cmd_client = MPDClient()
-            cmd_client.connect(self.host, self.port)
-            getattr(cmd_client, func)(*args)
-            cmd_client.disconnect()
-        except Exception as e:
-            print(f"MPD Command Error ({func}): {e}")
-
-
-# --- Taskbar Square Flyout Widget ---
-class FluentMPDFlyout(QWidget):
-    def __init__(self, tray_icon: QSystemTrayIcon):
-        super().__init__()
-        self.tray_icon = tray_icon
-        self.opened_by_hover = False
-        setTheme(Theme.AUTO)
-
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint |
-            Qt.WindowType.WindowStaysOnTopHint |
-            Qt.WindowType.Tool
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
-
-        self.worker = MPDWorker()
-        self.init_ui()
-        self.bind_signals()
-        self.init_hover_timers()
-        self.worker.start()
-
-    def init_ui(self):
-        self.setFixedSize(210, 240)
-
-        self.card = CardWidget(self)
-        self.card.setFixedSize(210, 240)
-        self.card.setStyleSheet("""
-            CardWidget {
-                background-color: rgba(32, 32, 32, 0.95);
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 10px;
-            }
-        """)
-
-        main_layout = QVBoxLayout(self.card)
-        main_layout.setContentsMargins(10, 10, 10, 10)
-        main_layout.setSpacing(8)
-
-        # 1. TOP: Album Cover Art
-        cover_container_layout = QHBoxLayout()
-        cover_container_layout.addStretch()
-        self.cover_label = BodyLabel(self.card)
-        self.cover_label.setFixedSize(120, 120)
-        self.cover_label.setStyleSheet(
-            "background-color: rgba(0, 0, 0, 0.2); border-radius: 6px;"
-        )
-        self.cover_label.setScaledContents(True)
-        cover_container_layout.addWidget(self.cover_label)
-        cover_container_layout.addStretch()
-
-        # 2. MIDDLE: Song Info
-        info_layout = QVBoxLayout()
-        info_layout.setSpacing(1)
-        info_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        title_font = QFont("Segoe UI", 10, QFont.Weight.Bold)
-        artist_font = QFont("Segoe UI", 9)
-
-        self.title_label = MarqueeLabel("Not Connected", self.card)
-        self.title_label.setFont(title_font)
-        self.title_label.setStyleSheet("color: white;")
-        self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.title_label.setFixedWidth(190)
-
-        self.artist_label = CaptionLabel("Waiting for MPD...", self.card)
-        self.artist_label.setFont(artist_font)
-        self.artist_label.setStyleSheet("color: rgba(255, 255, 255, 0.6);")
-        self.artist_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.artist_label.setFixedWidth(190)
-
-        info_layout.addWidget(self.title_label)
-        info_layout.addWidget(self.artist_label)
-
-        # 3. BOTTOM: Playback Controls
-        controls_layout = QHBoxLayout()
-        controls_layout.setSpacing(10)
-        controls_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        # Using clean text symbols for media playback buttons to guarantee compatibility
-        self.btn_prev = TransparentToolButton(self.card)
-        self.btn_prev.setText("◀")
-        
-        self.btn_play = TransparentToolButton(FIF.PLAY, self.card)
-        
-        self.btn_next = TransparentToolButton(self.card)
-        self.btn_next.setText("▶")
-
-        for btn in (self.btn_prev, self.btn_play, self.btn_next):
-            btn.setFixedSize(32, 32)
-
-        controls_layout.addWidget(self.btn_prev)
-        controls_layout.addWidget(self.btn_play)
-        controls_layout.addWidget(self.btn_next)
-
-        main_layout.addLayout(cover_container_layout)
-        main_layout.addLayout(info_layout)
-        main_layout.addLayout(controls_layout)
-
-    def init_hover_timers(self):
-        self.hover_poll_timer = QTimer(self)
-        self.hover_poll_timer.setInterval(60)
-        self.hover_poll_timer.timeout.connect(self._poll_cursor)
-        self.hover_poll_timer.start()
-
-        self.hover_open_timer = QTimer(self)
-        self.hover_open_timer.setSingleShot(True)
-        self.hover_open_timer.setInterval(120)
-        self.hover_open_timer.timeout.connect(self._open_from_hover)
-
-        self.hover_hide_timer = QTimer(self)
-        self.hover_hide_timer.setSingleShot(True)
-        self.hover_hide_timer.setInterval(150)
-        self.hover_hide_timer.timeout.connect(self._hide_from_hover)
-
-    def _is_cursor_over_tray(self, pos: QPoint) -> bool:
-        tray_rect = self.tray_icon.geometry()
-        return not tray_rect.isEmpty() and tray_rect.adjusted(-2, -2, 2, 2).contains(pos)
-
-    def _is_cursor_over_flyout(self, pos: QPoint) -> bool:
-        if not self.isVisible():
-            return False
-        # Slight margin bridges the 8px gap between tray icon and flyout
-        return self.frameGeometry().adjusted(-4, -4, 4, 12).contains(pos)
-
-    def _poll_cursor(self):
-        pos = QCursor.pos()
-        over_tray = self._is_cursor_over_tray(pos)
-        over_flyout = self._is_cursor_over_flyout(pos)
-
-        if over_tray:
-            self.hover_hide_timer.stop()
-            if not self.isVisible() and not self.hover_open_timer.isActive():
-                self.hover_open_timer.start()
-        elif over_flyout:
-            self.hover_open_timer.stop()
-            self.hover_hide_timer.stop()
+    def _set_flyout_visible(self, visible: bool):
+        if self._closing:
+            return
+        if visible:
+            self._position_above_tray()
+            self.root.attributes("-alpha", 1.0)
+            self.root.update_idletasks()
+            self._apply_win32_topmost_noactivate(self.flyout_x, self.flyout_y, True)
+            self._flyout_shown = True
         else:
-            self.hover_open_timer.stop()
-            if self.isVisible() and self.opened_by_hover and not self.hover_hide_timer.isActive():
-                self.hover_hide_timer.start()
-
-    def _open_from_hover(self):
-        if not self.isVisible():
-            self.opened_by_hover = True
-            self._position_and_show(activate=False)
-
-    def _hide_from_hover(self):
-        pos = QCursor.pos()
-        if not self._is_cursor_over_tray(pos) and not self._is_cursor_over_flyout(pos):
-            self.hide()
             self.opened_by_hover = False
+            self._flyout_shown = False
+            self.flyout_x = -2000
+            self.flyout_y = -2000
+            self.root.attributes("-alpha", 0.0)
+            self.root.geometry(f"{self.WIDTH}x{self.HEIGHT}+-2000+-2000")
+            self.root.update_idletasks()
 
-    def bind_signals(self):
-        self.worker.song_updated.connect(self.on_song_change)
-        self.worker.status_updated.connect(self.on_status_change)
-        self.worker.cover_art_updated.connect(self.on_cover_change)
-        self.worker.connection_changed.connect(self.on_connection_change)
+    def show_flyout(self, from_hover=False):
+        if self._closing:
+            return
+        if self.hide_after_id is not None:
+            try:
+                self.root.after_cancel(self.hide_after_id)
+            except Exception:
+                pass
+            self.hide_after_id = None
 
-        self.btn_play.clicked.connect(lambda: self.worker.send_command("pause"))
-        self.btn_prev.clicked.connect(lambda: self.worker.send_command("previous"))
-        self.btn_next.clicked.connect(lambda: self.worker.send_command("next"))
+        self.opened_by_hover = from_hover
+        self._set_flyout_visible(True)
 
-    def on_song_change(self, song: dict):
-        self.title_label.setText(song.get("title", song.get("file", "Unknown")))
-        self.artist_label.setText(song.get("artist", "Unknown Artist"))
+    def hide_flyout(self):
+        self.hide_after_id = None
+        self._set_flyout_visible(False)
 
-    def on_status_change(self, status: dict):
-        state = status.get("state", "stop")
-        self.btn_play.setIcon(FIF.PAUSE if state == "play" else FIF.PLAY)
+    def _is_cursor_over_tray_icon(self, px: int, py: int) -> bool:
+        rect = get_tray_icon_rect(self.tray_hwnd, ID_TRAY_ICON)
+        if rect:
+            left, top, right, bottom = rect
+            return (left - 4 <= px <= right + 4) and (top - 4 <= py <= bottom + 4)
 
-    def on_cover_change(self, binary_data: bytes):
-        if binary_data:
-            pixmap = QPixmap()
-            pixmap.loadFromData(binary_data)
-            self.cover_label.setPixmap(pixmap)
-        else:
-            self.cover_label.clear()
+        sw, sh = self._screen_size_px()
+        return (px >= sw - 500) and (py >= sh - 72)
 
-    def on_connection_change(self, connected: bool):
-        if not connected:
-            self.title_label.setText("Disconnected")
-            self.artist_label.setText("Reconnecting...")
+    def _is_cursor_over_flyout(self, px: int, py: int) -> bool:
+        if not self._flyout_shown:
+            return False
+        return (
+            self.flyout_x - 6 <= px <= self.flyout_x + self.WIDTH + 6
+        ) and (
+            self.flyout_y - 6 <= py <= self.flyout_y + self.HEIGHT + 16
+        )
 
-    def _position_and_show(self, activate: bool):
-        tray_rect = self.tray_icon.geometry()
-        screen_geometry = QApplication.primaryScreen().geometry()
-
-        if not tray_rect.isEmpty():
-            x = tray_rect.x() + (tray_rect.width() // 2) - (self.width() // 2)
-            y = tray_rect.y() - self.height() - 8
-        else:
-            x = screen_geometry.width() - self.width() - 16
-            y = screen_geometry.height() - self.height() - 56
-
-        if x < screen_geometry.x():
-            x = screen_geometry.x() + 8
-        elif x + self.width() > screen_geometry.x() + screen_geometry.width():
-            x = screen_geometry.x() + screen_geometry.width() - self.width() - 8
-
-        self.move(x, y)
-        self.show()
-        self.raise_()
-        if activate:
-            self.activateWindow()
-
-    def toggle_position_above_tray(self):
-        if self.isVisible() and not self.opened_by_hover:
-            self.hide()
+    def _poll_timer(self):
+        if self._closing:
             return
 
-        self.opened_by_hover = False
-        self._position_and_show(activate=True)
+        self._drain_queues()
+        if self._closing:
+            return
 
-    def closeEvent(self, event):
-        self.hover_poll_timer.stop()
-        self.hover_open_timer.stop()
-        self.hover_hide_timer.stop()
-        self.worker.stop()
-        self.worker.wait(1000)
-        event.accept()
+        px, py = win32gui.GetCursorPos()
+        over_tray = self._is_cursor_over_tray_icon(px, py)
+        over_flyout = self._is_cursor_over_flyout(px, py)
+        now = time.monotonic()
+
+        if over_tray:
+            self.last_tray_hover_time = now
+            if self.hide_after_id is not None:
+                try:
+                    self.root.after_cancel(self.hide_after_id)
+                except Exception:
+                    pass
+                self.hide_after_id = None
+
+            if not self._flyout_shown:
+                if self.hover_candidate_since is None:
+                    self.hover_candidate_since = now
+                elif (now - self.hover_candidate_since) >= 0.12:
+                    self.show_flyout(from_hover=True)
+        elif over_flyout:
+            self.hover_candidate_since = None
+            if self.hide_after_id is not None:
+                try:
+                    self.root.after_cancel(self.hide_after_id)
+                except Exception:
+                    pass
+                self.hide_after_id = None
+        else:
+            self.hover_candidate_since = None
+            if (
+                self._flyout_shown
+                and self.opened_by_hover
+                and (now - self.last_tray_hover_time) > 0.15
+                and self.hide_after_id is None
+            ):
+                self.hide_after_id = self.root.after(150, self.hide_flyout)
+
+        if not self._closing:
+            self.poll_after_id = self.root.after(60, self._poll_timer)
+
+    def quit_app(self):
+        if self._closing:
+            return
+        self._closing = True
+        self.mpd.stop()
+        self.title_marquee.stop()
+        self.artist_marquee.stop()
+
+        for timer_id in (self.hide_after_id, self.poll_after_id):
+            if timer_id is not None:
+                try:
+                    self.root.after_cancel(timer_id)
+                except Exception:
+                    pass
+
+        if self._tray_tid:
+            try:
+                win32gui.PostThreadMessage(self._tray_tid, win32con.WM_QUIT, 0, 0)
+            except Exception:
+                pass
+
+        try:
+            self.root.quit()
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def run(self):
+        self.root.mainloop()
 
 
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    app.setQuitOnLastWindowClosed(False)
-
-    tray_icon = QSystemTrayIcon(FIF.MUSIC.icon(Theme.DARK), app)
-    widget = FluentMPDFlyout(tray_icon)
-
-    tray_menu = QMenu()
-    quit_action = QAction("Quit", app)
-
-    def clean_exit():
-        widget.close()
-        app.quit()
-
-    quit_action.triggered.connect(clean_exit)
-
-    tray_menu.addAction(quit_action)
-    tray_icon.setContextMenu(tray_menu)
-
-    tray_icon.activated.connect(
-        lambda reason: widget.worker.send_command("pause")
-        if reason == QSystemTrayIcon.ActivationReason.Trigger else None
-    )
-
-    tray_icon.show()
-    sys.exit(app.exec())
+    FlyoutApp().run()
