@@ -2,7 +2,7 @@ This was built 100% by Gemini free version because I'm a broke student with no c
 
 # Windows MPD Taskbar Widget
 
-A lightweight, native Fluent Design system tray control widget for Music Player Daemon (MPD) on Windows 11, built with Python, `PySide6`, and `PySide6-Fluent-Widgets`.
+A lightweight system tray now-playing flyout for Music Player Daemon (MPD) on Windows 10 and 11, built with Python, `tkinter`, `Pillow`, `pywin32`, and `python-mpd2`.
 
 ## Features
 
@@ -13,7 +13,7 @@ A lightweight, native Fluent Design system tray control widget for Music Player 
 * **Auto-Hiding:** Automatically dismisses when losing focus.
 * **Live Album Art:** Fetches and displays current track cover art directly from MPD (`readpicture`).
 * **Smooth Marquee:** Seamless left-scrolling continuous loop text for long song titles/artists.
-* **Robust Threading:** Background `QThread` polling loop with clean exit synchronization.
+* **Thread-Safe Polling:** Background MPD `idle` listener and dedicated Win32 tray thread queuing events cleanly to the `tkinter` main loop.
 
 ![MPD Widget Preview](preview.png)
 
