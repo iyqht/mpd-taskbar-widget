@@ -297,9 +297,11 @@ class FlyoutApp:
         self.root.geometry(f"{self.WIDTH}x{self.HEIGHT}+-2000+-2000")
         self.root.update_idletasks()
 
+        self.placeholder_photo = self._make_placeholder_photo()
+
         self.flyout_x = -2000
         self.flyout_y = -2000
-        self.cover_photo = None
+        self.cover_photo = self.placeholder_photo
         self.opened_by_hover = False
         self.last_tray_hover_time = 0.0
         self.hover_candidate_since = None
@@ -319,6 +321,25 @@ class FlyoutApp:
 
         self.poll_after_id = self.root.after(60, self._poll_timer)
 
+    def _make_placeholder_photo(self) -> ImageTk.PhotoImage:
+        img = Image.new("RGBA", (self.COVER_SIZE, self.COVER_SIZE), (20, 20, 20, 255))
+        draw = ImageDraw.Draw(img)
+        pad = 56
+        draw.ellipse(
+            (pad, pad, self.COVER_SIZE - pad, self.COVER_SIZE - pad),
+            fill=(38, 38, 38, 255),
+            outline=(70, 70, 70, 255),
+            width=2,
+        )
+        cx = self.COVER_SIZE // 2
+        cy = self.COVER_SIZE // 2
+        r = 18
+        draw.polygon(
+            [(cx - r // 2, cy - r), (cx - r // 2, cy + r), (cx + r, cy)],
+            fill=(140, 140, 140, 255),
+        )
+        return ImageTk.PhotoImage(img)
+
     def _build_ui(self):
         outer = tk.Frame(
             self.root,
@@ -328,8 +349,24 @@ class FlyoutApp:
         )
         outer.pack(fill="both", expand=True)
 
-        self.cover_label = tk.Label(outer, bg=self.SURFACE, width=self.COVER_SIZE, height=self.COVER_SIZE)
-        self.cover_label.pack(pady=(22, 16))
+        cover_frame = tk.Frame(
+            outer,
+            bg=self.SURFACE,
+            width=self.COVER_SIZE,
+            height=self.COVER_SIZE,
+            highlightthickness=0,
+        )
+        cover_frame.pack(pady=(22, 16))
+        cover_frame.pack_propagate(False)
+
+        self.cover_label = tk.Label(
+            cover_frame,
+            bg=self.SURFACE,
+            image=self.placeholder_photo,
+            bd=0,
+            highlightthickness=0,
+        )
+        self.cover_label.pack(fill="both", expand=True)
 
         self.title_marquee = MarqueeCanvas(
             outer,
@@ -478,8 +515,7 @@ class FlyoutApp:
         if not connected:
             self.title_marquee.set_text("Disconnected")
             self.artist_marquee.set_text("Reconnecting...")
-            self.cover_label.config(image="", width=self.COVER_SIZE, height=self.COVER_SIZE)
-            self.cover_photo = None
+            self._set_cover_art(b"")
             return
 
         title = song.get("title") or song.get("file") or "Unknown"
@@ -487,18 +523,22 @@ class FlyoutApp:
         self.title_marquee.set_text(title)
         self.artist_marquee.set_text(artist)
 
+        self._set_cover_art(art_bytes)
+
+    def _set_cover_art(self, art_bytes: bytes):
         if art_bytes:
             try:
                 img = Image.open(io.BytesIO(art_bytes)).convert("RGBA")
                 img = img.resize((self.COVER_SIZE, self.COVER_SIZE), Image.Resampling.LANCZOS)
-                self.cover_photo = ImageTk.PhotoImage(img)
-                self.cover_label.config(image=self.cover_photo, width=self.COVER_SIZE, height=self.COVER_SIZE)
+                photo = ImageTk.PhotoImage(img)
+                self.cover_photo = photo
+                self.cover_label.config(image=photo)
                 return
             except Exception:
                 pass
 
-        self.cover_photo = None
-        self.cover_label.config(image="", width=self.COVER_SIZE, height=self.COVER_SIZE)
+        self.cover_photo = self.placeholder_photo
+        self.cover_label.config(image=self.placeholder_photo)
 
     def _screen_size_px(self):
         sw = win32api.GetSystemMetrics(0)
