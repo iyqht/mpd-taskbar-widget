@@ -5,6 +5,7 @@ import queue
 import threading
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 from PIL import Image, ImageDraw, ImageTk
 from mpd import MPDClient, MPDError
 import win32api
@@ -216,12 +217,13 @@ class MarqueeCanvas(tk.Canvas):
         self._redraw()
 
     def _recompute_metrics(self):
-        temp = tk.Label(self, text=self.text, font=self.font)
-        temp.update_idletasks()
-        self.text_px = temp.winfo_reqwidth()
-        temp.destroy()
+        try:
+            f = tkfont.Font(font=self.font)
+            self.text_px = f.measure(self.text)
+        except Exception:
+            self.text_px = len(self.text) * 8
         self.overflows = self.text_px > (int(self["width"]) + 4)
-
+        
     def _redraw(self):
         if self._stopped:
             return
@@ -492,11 +494,14 @@ class FlyoutApp:
 
             if self._closing:
                 return
-            if action == "pause":
-                self.mpd.send_command("pause")
-            elif action == "quit":
-                self.quit_app()
-                return
+            try:
+                if action == "pause":
+                    self.mpd.send_command("pause")
+                elif action == "quit":
+                    self.quit_app()
+                    return
+            except Exception:
+                pass
 
         latest_state = None
         while True:
@@ -506,8 +511,65 @@ class FlyoutApp:
                 break
 
         if latest_state is not None and not self._closing:
-            self._apply_state(*latest_state)
+            try:
+                self._apply_state(*latest_state)
+            except Exception:
+                pass
 
+    def _poll_timer(self):
+        if self._closing:
+            return
+
+        try:
+            self._drain_queues()
+            if self._closing:
+                return
+
+            px, py = win32gui.GetCursorPos()
+            over_tray = self._is_cursor_over_tray_icon(px, py)
+            over_flyout = self._is_cursor_over_flyout(px, py)
+            now = time.monotonic()
+
+            if over_tray:
+                self.last_tray_hover_time = now
+                if self.hide_after_id is not None:
+                    try:
+                        self.root.after_cancel(self.hide_after_id)
+                    except Exception:
+                        pass
+                    self.hide_after_id = None
+
+                if not self._flyout_shown:
+                    if self.hover_candidate_since is None:
+                        self.hover_candidate_since = now
+                    elif (now - self.hover_candidate_since) >= 0.12:
+                        self.show_flyout(from_hover=True)
+            elif over_flyout:
+                self.hover_candidate_since = None
+                if self.hide_after_id is not None:
+                    try:
+                        self.root.after_cancel(self.hide_after_id)
+                    except Exception:
+                        pass
+                    self.hide_after_id = None
+            else:
+                self.hover_candidate_since = None
+                if (
+                    self._flyout_shown
+                    and self.opened_by_hover
+                    and (now - self.last_tray_hover_time) > 0.15
+                    and self.hide_after_id is None
+                ):
+                    self.hide_after_id = self.root.after(150, self.hide_flyout)
+        except Exception:
+            pass
+        finally:
+            if not self._closing:
+                try:
+                    self.poll_after_id = self.root.after(60, self._poll_timer)
+                except Exception:
+                    pass
+                
     def _apply_state(self, connected, status, song, art_bytes):
         if self._closing:
             return
@@ -638,54 +700,6 @@ class FlyoutApp:
         ) and (
             self.flyout_y - 6 <= py <= self.flyout_y + self.HEIGHT + 16
         )
-
-    def _poll_timer(self):
-        if self._closing:
-            return
-
-        self._drain_queues()
-        if self._closing:
-            return
-
-        px, py = win32gui.GetCursorPos()
-        over_tray = self._is_cursor_over_tray_icon(px, py)
-        over_flyout = self._is_cursor_over_flyout(px, py)
-        now = time.monotonic()
-
-        if over_tray:
-            self.last_tray_hover_time = now
-            if self.hide_after_id is not None:
-                try:
-                    self.root.after_cancel(self.hide_after_id)
-                except Exception:
-                    pass
-                self.hide_after_id = None
-
-            if not self._flyout_shown:
-                if self.hover_candidate_since is None:
-                    self.hover_candidate_since = now
-                elif (now - self.hover_candidate_since) >= 0.12:
-                    self.show_flyout(from_hover=True)
-        elif over_flyout:
-            self.hover_candidate_since = None
-            if self.hide_after_id is not None:
-                try:
-                    self.root.after_cancel(self.hide_after_id)
-                except Exception:
-                    pass
-                self.hide_after_id = None
-        else:
-            self.hover_candidate_since = None
-            if (
-                self._flyout_shown
-                and self.opened_by_hover
-                and (now - self.last_tray_hover_time) > 0.15
-                and self.hide_after_id is None
-            ):
-                self.hide_after_id = self.root.after(150, self.hide_flyout)
-
-        if not self._closing:
-            self.poll_after_id = self.root.after(60, self._poll_timer)
 
     def quit_app(self):
         if self._closing:
