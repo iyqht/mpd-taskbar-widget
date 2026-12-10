@@ -71,7 +71,7 @@ Alternatively, use the provided `run-mpd-widget.bat` script to launch it silentl
 ```bat
 @echo off
 cd /d "%~dp0"
-start /B .venv\Scripts\pythonw.exe mpd_taskbar_widget.py
+start /B pythonw.exe mpd_taskbar_widget.py
 
 ```
 
